@@ -1,0 +1,39 @@
+.TH BROUPDATE 1 "December 2026" "BroUpdate 1.0.0" "User Commands"
+.SH NAME
+broupdate \- dark GTK4 + libadwaita system updater for Debian
+.SH SYNOPSIS
+.B broupdate
+[\fIOPTION\fR]
+.SH DESCRIPTION
+.B BroUpdate
+is a lightweight dark GTK4 and libadwaita APT system updater designed for
+Debian and Xfce.
+.PP
+It checks upgradable packages read-only without requiring root privileges on
+startup, groups updates with clear Security, Kernel, and System badges, lets
+you toggle individual packages, streams live APT progress in a collapsible
+Details drawer, and displays recent APT history from
+.IR /var/log/apt/history.log .
+.PP
+Privileged operations (refreshing package lists and installing updates) run
+through
+.BR pkexec (1)
+and never invoke
+.B apt autoremove
+automatically.
+.PP
+By design, the application has no settings.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show a brief usage message and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the version number and exit.
+.TP
+.BR \-\-preview ", " \-\-demo
+Open BroUpdate with sample packages and history for visual preview.
+.SH AUTHOR
+Tux Bros <tuxbros@users.noreply.github.com>
+.SH LICENSE
+MIT License. Copyright (c) 2026 Tux Bros.

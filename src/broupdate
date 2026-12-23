@@ -1,0 +1,1440 @@
+#!/usr/bin/env python3
+"""BroUpdate — Dark GTK4 + libadwaita system updater for Debian."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import glob
+import gzip
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable, Sequence
+
+__version__ = "1.0.0"
+
+APP_ID = "org.tuxbros.BroUpdate"
+APP_NAME = "BroUpdate"
+
+KERNEL_PREFIXES = (
+    "linux-image",
+    "linux-headers",
+    "linux-libc",
+    "firmware-",
+)
+
+VALID_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+UPGRADABLE_LINE_RE = re.compile(
+    r"^(?P<name>[^/\s]+)/(?P<suite>\S+)\s+(?P<new>\S+)\s+(?P<arch>\S+)\s+\[upgradable from:\s*(?P<old>[^\]]+)\]"
+)
+HISTORY_PKG_RE = re.compile(r"([^,\s()]+)\s*\(([^)]*)\)")
+
+
+@dataclass(frozen=True)
+class PackageUpdate:
+    """Represents one upgradable APT package."""
+
+    name: str
+    old_version: str
+    new_version: str
+    suite: str
+    size_bytes: int = 0
+    category: str = "System"
+    arch: str = ""
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """Represents one APT history transaction."""
+
+    start_date: str
+    action: str
+    packages: tuple[str, ...] = field(default_factory=tuple)
+    commandline: str = ""
+
+
+def classify_package(name: str, suite: str) -> str:
+    """Classify a package into Security, Kernel, or System."""
+    if "security" in (suite or "").lower():
+        return "Security"
+    lower_name = (name or "").lower()
+    if any(lower_name.startswith(prefix) for prefix in KERNEL_PREFIXES):
+        return "Kernel"
+    return "System"
+
+
+def format_size(num_bytes: int) -> str:
+    """Format byte size into a compact human-readable string."""
+    if num_bytes <= 0:
+        return ""
+    units = ("B", "KB", "MB", "GB")
+    value = float(num_bytes)
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(value)} B"
+            if value >= 100:
+                return f"{value:.0f} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def format_relative_time(timestamp: float | None, now: float | None = None) -> str:
+    """Return a concise 'Checked ...' label for a UNIX timestamp."""
+    if not timestamp:
+        return "Checked just now"
+    current = time.time() if now is None else now
+    delta = max(0, int(current - timestamp))
+    if delta < 60:
+        return "Checked just now"
+    minutes = delta // 60
+    if minutes < 60:
+        return f"Checked {minutes} min ago"
+    hours = minutes // 60
+    if hours < 24:
+        suffix = "hr" if hours == 1 else "hrs"
+        return f"Checked {hours} {suffix} ago"
+    days = hours // 24
+    suffix = "day" if days == 1 else "days"
+    return f"Checked {days} {suffix} ago"
+
+
+def get_os_pretty_name(os_release_path: str = "/etc/os-release") -> str:
+    """Read a clean distro label such as 'Debian 13 Trixie'."""
+    try:
+        with open(os_release_path, "r", encoding="utf-8", errors="replace") as fh:
+            data: dict[str, str] = {}
+            for line in fh:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip().strip('"')
+        pretty = data.get("PRETTY_NAME", "")
+        if "Debian" in pretty:
+            ver = data.get("VERSION_ID", "")
+            code = data.get("VERSION_CODENAME", "").capitalize()
+            if ver and code:
+                return f"Debian {ver} {code}"
+        if pretty:
+            return pretty
+    except OSError:
+        pass
+    return "Debian GNU/Linux"
+
+
+def get_last_apt_update_timestamp() -> float | None:
+    """Return the most recent APT cache/lists modification timestamp."""
+    candidates = (
+        "/var/lib/apt/periodic/update-success-stamp",
+        "/var/cache/apt/pkgcache.bin",
+        "/var/lib/apt/lists",
+    )
+    mtimes: list[float] = []
+    for path in candidates:
+        try:
+            mtimes.append(os.path.getmtime(path))
+        except OSError:
+            continue
+    return max(mtimes) if mtimes else None
+
+
+def parse_apt_upgradable(output: str) -> list[PackageUpdate]:
+    """Parse apt list --upgradable stdout into PackageUpdate objects."""
+    updates: list[PackageUpdate] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("Listing"):
+            continue
+        match = UPGRADABLE_LINE_RE.match(line)
+        if not match:
+            continue
+        name = match.group("name").strip()
+        suite = match.group("suite").strip()
+        new_ver = match.group("new").strip()
+        old_ver = match.group("old").strip()
+        arch = match.group("arch").strip()
+        updates.append(
+            PackageUpdate(
+                name=name,
+                old_version=old_ver,
+                new_version=new_ver,
+                suite=suite,
+                size_bytes=0,
+                category=classify_package(name, suite),
+                arch=arch,
+            )
+        )
+    return updates
+
+
+def parse_apt_cache_show(output: str) -> dict[tuple[str, str], tuple[int, str]]:
+    """Parse apt-cache show output into {(name, version): (size_bytes, summary)}."""
+    info: dict[tuple[str, str], tuple[int, str]] = {}
+    for stanza in (output or "").split("\n\n"):
+        pkg = ""
+        ver = ""
+        size = 0
+        desc = ""
+        for line in stanza.splitlines():
+            if line.startswith("Package:"):
+                pkg = line.split(":", 1)[1].strip()
+            elif line.startswith("Version:"):
+                ver = line.split(":", 1)[1].strip()
+            elif line.startswith("Size:"):
+                raw_size = line.split(":", 1)[1].strip()
+                try:
+                    size = int(raw_size)
+                except ValueError:
+                    size = 0
+            elif line.startswith("Description:") or line.startswith("Description-en:"):
+                if not desc:
+                    desc = line.split(":", 1)[1].strip()
+        if pkg and ver:
+            info[(pkg, ver)] = (size, desc)
+    return info
+
+
+def enrich_updates_with_metadata(
+    updates: Sequence[PackageUpdate],
+    cache_show_output: str,
+) -> list[PackageUpdate]:
+    """Attach download sizes and descriptions from apt-cache show output."""
+    meta = parse_apt_cache_show(cache_show_output)
+    enriched: list[PackageUpdate] = []
+    for pkg in updates:
+        size_bytes, desc = meta.get((pkg.name, pkg.new_version), (pkg.size_bytes, pkg.description))
+        enriched.append(
+            PackageUpdate(
+                name=pkg.name,
+                old_version=pkg.old_version,
+                new_version=pkg.new_version,
+                suite=pkg.suite,
+                size_bytes=size_bytes,
+                category=pkg.category,
+                arch=pkg.arch,
+                description=desc,
+            )
+        )
+    order = {"Security": 0, "Kernel": 1, "System": 2}
+    enriched.sort(key=lambda item: (order.get(item.category, 9), item.name.lower()))
+    return enriched
+
+
+def query_upgradable_packages() -> tuple[list[PackageUpdate], int]:
+    """Query APT read-only (no root required) for upgradable & broken packages."""
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+
+    try:
+        proc = subprocess.run(
+            ["apt", "list", "--upgradable"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        updates = parse_apt_upgradable(proc.stdout)
+    except (OSError, subprocess.SubprocessError):
+        updates = []
+
+    if updates:
+        specs = [f"{p.name}={p.new_version}" for p in updates if VALID_PKG_RE.match(p.name)]
+        if specs:
+            try:
+                show_proc = subprocess.run(
+                    ["apt-cache", "show", *specs],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                    check=False,
+                )
+                updates = enrich_updates_with_metadata(updates, show_proc.stdout)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    broken = 0
+    try:
+        audit_proc = subprocess.run(
+            ["dpkg", "--audit"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        if audit_proc.stdout.strip():
+            broken = sum(
+                1
+                for line in audit_proc.stdout.splitlines()
+                if line.startswith(" ") and line.strip()
+            )
+            if broken == 0:
+                broken = 1
+    except (OSError, subprocess.SubprocessError):
+        broken = 0
+
+    return updates, broken
+
+
+def _parse_history_pkg_field(raw_value: str) -> list[str]:
+    """Extract clean package names (without :arch) from an APT history field."""
+    names: list[str] = []
+    for match in HISTORY_PKG_RE.finditer(raw_value or ""):
+        pkg_token = match.group(1).strip()
+        if ":" in pkg_token:
+            pkg_token = pkg_token.split(":", 1)[0]
+        if pkg_token and pkg_token not in names:
+            names.append(pkg_token)
+    return names
+
+
+def parse_apt_history_text(text: str) -> list[HistoryEntry]:
+    """Parse APT history.log text into HistoryEntry records (newest first)."""
+    entries: list[HistoryEntry] = []
+    for stanza in (text or "").split("\n\n"):
+        stanza = stanza.strip()
+        if not stanza:
+            continue
+        fields: dict[str, str] = {}
+        for line in stanza.splitlines():
+            if ":" in line:
+                key, val = line.split(":", 1)
+                fields[key.strip()] = val.strip()
+
+        start_date = re.sub(r"\s+", " ", fields.get("Start-Date", "")).strip()
+        if not start_date:
+            continue
+        commandline = fields.get("Commandline", "")
+
+        action_keys = ("Upgrade", "Install", "Remove", "Purge", "Downgrade")
+        found_any = False
+        for action in action_keys:
+            if action in fields:
+                pkgs = _parse_history_pkg_field(fields[action])
+                if pkgs:
+                    entries.append(
+                        HistoryEntry(
+                            start_date=start_date,
+                            action=action,
+                            packages=tuple(pkgs),
+                            commandline=commandline,
+                        )
+                    )
+                    found_any = True
+        if not found_any and commandline:
+            entries.append(
+                HistoryEntry(
+                    start_date=start_date,
+                    action="Operation",
+                    packages=(),
+                    commandline=commandline,
+                )
+            )
+
+    entries.sort(key=lambda e: e.start_date, reverse=True)
+    return entries
+
+
+def read_apt_history(log_dir: str = "/var/log/apt", max_entries: int = 50) -> list[HistoryEntry]:
+    """Read /var/log/apt/history.log and rotated .gz logs safely without root."""
+    entries: list[HistoryEntry] = []
+    main_log = os.path.join(log_dir, "history.log")
+    if os.path.isfile(main_log):
+        try:
+            with open(main_log, "r", encoding="utf-8", errors="replace") as fh:
+                entries.extend(parse_apt_history_text(fh.read()))
+        except OSError:
+            pass
+
+    if len(entries) < max_entries:
+        rotated = sorted(glob.glob(os.path.join(log_dir, "history.log.*.gz")))
+        for gz_path in rotated[:4]:
+            try:
+                with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as fh:
+                    entries.extend(parse_apt_history_text(fh.read()))
+            except OSError:
+                continue
+            if len(entries) >= max_entries:
+                break
+
+    entries.sort(key=lambda e: e.start_date, reverse=True)
+    return entries[:max_entries]
+
+
+def build_refresh_command() -> list[str]:
+    """Build the privileged APT repository refresh command."""
+    return ["pkexec", "apt-get", "update"]
+
+
+def build_upgrade_command(
+    all_packages: Sequence[str],
+    selected_packages: Sequence[str],
+) -> list[str]:
+    """Build the privileged APT upgrade command.
+
+    Never invokes autoremove.
+    """
+    valid_all = [p for p in all_packages if VALID_PKG_RE.match(p)]
+    valid_selected = [p for p in selected_packages if VALID_PKG_RE.match(p)]
+    if not valid_selected:
+        raise ValueError("No valid packages selected for upgrade")
+
+    base = [
+        "pkexec",
+        "env",
+        "DEBIAN_FRONTEND=noninteractive",
+        "apt-get",
+        "-y",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    ]
+    if valid_all and set(valid_selected) == set(valid_all):
+        return [*base, "upgrade"]
+    return [*base, "install", "--only-upgrade", *valid_selected]
+
+
+def get_preview_data() -> tuple[list[PackageUpdate], list[HistoryEntry]]:
+    """Return realistic sample updates and history for --preview mode."""
+    updates = [
+        PackageUpdate(
+            name="firefox",
+            old_version="133.0.3",
+            new_version="134.0",
+            suite="trixie-security",
+            size_bytes=int(12.1 * 1024 * 1024),
+            category="Security",
+            arch="amd64",
+            description="Mozilla Firefox web browser",
+        ),
+        PackageUpdate(
+            name="linux-image-amd64",
+            old_version="6.12.9",
+            new_version="6.12.10",
+            suite="trixie-updates",
+            size_bytes=int(4.8 * 1024 * 1024),
+            category="Kernel",
+            arch="amd64",
+            description="Linux kernel for 64-bit PCs (meta-package)",
+        ),
+        PackageUpdate(
+            name="mesa-vulkan-drivers",
+            old_version="24.2.8",
+            new_version="24.3.1",
+            suite="trixie",
+            size_bytes=int(1.5 * 1024 * 1024),
+            category="System",
+            arch="amd64",
+            description="Mesa Vulkan graphics drivers",
+        ),
+    ]
+    history = [
+        HistoryEntry(
+            start_date="2026-12-20 18:12:04",
+            action="Upgrade",
+            packages=("openssl", "libssl3t64", "ca-certificates"),
+            commandline="apt-get upgrade",
+        ),
+        HistoryEntry(
+            start_date="2026-12-19 09:45:19",
+            action="Install",
+            packages=("broauth", "tuxbros-grub-theme"),
+            commandline="apt install /tmp/broauth_1.0.0_all.deb",
+        ),
+        HistoryEntry(
+            start_date="2026-12-17 21:30:40",
+            action="Upgrade",
+            packages=("firefox-esr", "mesa-va-drivers", "libdrm2"),
+            commandline="apt-get upgrade",
+        ),
+    ]
+    return updates, history
+
+
+CUSTOM_CSS = """
+window {
+    background-color: #16171f;
+    color: #f0f1f6;
+}
+
+headerbar {
+    background-color: #1c1d27;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    padding-top: 6px;
+    padding-bottom: 6px;
+}
+
+.app-brand-title {
+    font-weight: 700;
+    font-size: 14.5px;
+    color: #f2f3f8;
+    margin-left: 4px;
+}
+
+.refresh-circle-btn {
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.refresh-circle-btn:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+}
+
+viewswitcher {
+    background-color: #13141b;
+    border-radius: 10px;
+    padding: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+viewswitcher button {
+    border-radius: 8px;
+    padding: 4px 18px;
+    min-height: 28px;
+    color: #9ea3b5;
+    font-weight: 600;
+    font-size: 13px;
+}
+
+viewswitcher button:checked {
+    background-color: #2f3344;
+    color: #ffffff;
+}
+
+.hero-card {
+    background-color: #21222e;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 16px;
+    padding: 20px 24px;
+}
+
+.hero-icon-ring {
+    min-width: 54px;
+    min-height: 54px;
+    border-radius: 999px;
+    background-color: rgba(124, 92, 255, 0.12);
+    border: 2px solid #7c5cff;
+    color: #d6ccff;
+}
+
+.hero-title {
+    font-size: 22px;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.hero-subtitle {
+    font-size: 13px;
+    color: #969bae;
+}
+
+.violet-pill-btn {
+    background-color: #7c5cff;
+    background-image: none;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 13.5px;
+    border-radius: 999px;
+    padding: 10px 24px;
+    border: none;
+    box-shadow: 0 4px 14px rgba(124, 92, 255, 0.28);
+}
+
+.violet-pill-btn:hover {
+    background-color: #8c6fff;
+}
+
+.violet-pill-btn:active {
+    background-color: #6b4ce6;
+}
+
+.violet-pill-btn:disabled {
+    background-color: rgba(124, 92, 255, 0.35);
+    color: rgba(255, 255, 255, 0.55);
+    box-shadow: none;
+}
+
+.section-heading {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: #8b90a5;
+    margin-top: 8px;
+    margin-bottom: 4px;
+}
+
+list.boxed-list {
+    background-color: #21222e;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 16px;
+}
+
+list.boxed-list > row {
+    background-color: transparent;
+    padding: 11px 18px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+list.boxed-list > row:last-child {
+    border-bottom: none;
+}
+
+.pkg-icon-box {
+    min-width: 38px;
+    min-height: 38px;
+    border-radius: 10px;
+    background-color: #2a2c3b;
+}
+
+.pkg-icon-security {
+    color: #34d399;
+}
+
+.pkg-icon-kernel {
+    color: #a78bfa;
+}
+
+.pkg-icon-system {
+    color: #60a5fa;
+}
+
+.pkg-name {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #f3f4f8;
+}
+
+.pkg-meta {
+    font-size: 12.5px;
+    color: #8f94a8;
+}
+
+.badge-pill {
+    border-radius: 999px;
+    padding: 4px 12px;
+    min-width: 64px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+.badge-security {
+    background-color: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+    border: 1px solid rgba(52, 211, 153, 0.22);
+}
+
+.badge-kernel {
+    background-color: rgba(124, 92, 255, 0.18);
+    color: #b79eff;
+    border: 1px solid rgba(167, 139, 250, 0.24);
+}
+
+.badge-system {
+    background-color: rgba(59, 130, 246, 0.16);
+    color: #60a5fa;
+    border: 1px solid rgba(96, 165, 250, 0.22);
+}
+
+.badge-upgrade {
+    background-color: rgba(124, 92, 255, 0.18);
+    color: #b79eff;
+}
+
+.badge-install {
+    background-color: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+}
+
+.badge-remove {
+    background-color: rgba(244, 63, 94, 0.16);
+    color: #fb7185;
+}
+
+switch {
+    background-color: #35384a;
+}
+
+switch:checked {
+    background-color: #7c5cff;
+}
+
+.progress-card {
+    background-color: #1c1d28;
+    border: 1px solid rgba(124, 92, 255, 0.28);
+    border-radius: 14px;
+    padding: 14px 18px;
+}
+
+progressbar trough {
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: #2c2e3e;
+}
+
+progressbar progress {
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: #7c5cff;
+}
+
+.details-log {
+    font-family: monospace;
+    font-size: 11.5px;
+    background-color: #13141c;
+    color: #c8cde0;
+    padding: 8px;
+    border-radius: 8px;
+}
+
+.history-card {
+    background-color: #21222e;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 14px;
+    padding: 14px 18px;
+}
+
+.history-date {
+    font-size: 13px;
+    font-weight: 700;
+    color: #e6e8f0;
+}
+
+.pkg-chip {
+    background-color: #2b2d3c;
+    color: #d6dae8;
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-family: monospace;
+}
+
+toast {
+    background-color: #1b1d27;
+    color: #e6e8f2;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+"""
+
+
+def create_app(preview: bool = False):
+    """Create and return the configured Adw.Application instance."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+    class BroUpdateWindow(Adw.ApplicationWindow):
+        def __init__(self, app: Adw.Application, preview_mode: bool = False) -> None:
+            super().__init__(
+                application=app,
+                title=APP_NAME,
+                default_width=780,
+                default_height=595,
+            )
+            self.preview_mode = preview_mode
+            self.os_name = "Debian 13 Trixie" if preview_mode else get_os_pretty_name()
+            self.updates: list[PackageUpdate] = []
+            self.selected_names: set[str] = set()
+            self.broken_count: int = 0
+            self.last_checked_ts: float | None = (
+                time.time() - 120 if preview_mode else get_last_apt_update_timestamp()
+            )
+            self.busy = False
+            self._pulse_source_id: int | None = None
+
+            self._build_ui()
+            self._load_initial_data()
+
+        def _build_ui(self) -> None:
+            toolbar_view = Adw.ToolbarView()
+
+            self.view_stack = Adw.ViewStack()
+            self.view_stack.set_vexpand(True)
+
+            self.view_switcher = Adw.ViewSwitcher()
+            self.view_switcher.set_stack(self.view_stack)
+            self.view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+
+            header = Adw.HeaderBar()
+            header.set_show_start_title_buttons(False)
+            header.set_show_end_title_buttons(True)
+            header.set_title_widget(self.view_switcher)
+
+            left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            left_box.set_valign(Gtk.Align.CENTER)
+
+            self.refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+            self.refresh_btn.set_tooltip_text("Refresh package lists")
+            self.refresh_btn.add_css_class("flat")
+            self.refresh_btn.add_css_class("refresh-circle-btn")
+            self.refresh_btn.connect("clicked", self._on_refresh_clicked)
+
+            brand_label = Gtk.Label(label=APP_NAME)
+            brand_label.add_css_class("app-brand-title")
+
+            left_box.append(self.refresh_btn)
+            left_box.append(brand_label)
+            header.pack_start(left_box)
+
+            toolbar_view.add_top_bar(header)
+
+            self.toast_overlay = Adw.ToastOverlay()
+            self.toast_overlay.set_child(self.view_stack)
+            toolbar_view.set_content(self.toast_overlay)
+
+            updates_page = self._build_updates_page()
+            history_page = self._build_history_page()
+
+            self.view_stack.add_titled_with_icon(updates_page, "updates", "Updates", "folder-download-symbolic")
+            self.view_stack.add_titled_with_icon(history_page, "history", "History", "document-open-recent-symbolic")
+
+            self.set_content(toolbar_view)
+
+        def _build_updates_page(self) -> Gtk.Widget:
+            self.updates_root_stack = Gtk.Stack()
+            self.updates_root_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+            clamp = Adw.Clamp()
+            clamp.set_maximum_size(740)
+            clamp.set_tightening_threshold(600)
+            clamp.set_margin_top(18)
+            clamp.set_margin_bottom(76)
+            clamp.set_margin_start(22)
+            clamp.set_margin_end(22)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+            hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+            hero.add_css_class("hero-card")
+            hero.set_valign(Gtk.Align.CENTER)
+
+            icon_ring = Gtk.Box()
+            icon_ring.add_css_class("hero-icon-ring")
+            icon_ring.set_size_request(54, 54)
+            icon_ring.set_hexpand(False)
+            icon_ring.set_vexpand(False)
+            icon_ring.set_halign(Gtk.Align.START)
+            icon_ring.set_valign(Gtk.Align.CENTER)
+            hero_icon = Gtk.Image.new_from_icon_name("folder-download-symbolic")
+            hero_icon.set_pixel_size(24)
+            hero_icon.set_hexpand(True)
+            hero_icon.set_vexpand(True)
+            icon_ring.append(hero_icon)
+
+            hero_text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            hero_text_box.set_hexpand(True)
+            hero_text_box.set_valign(Gtk.Align.CENTER)
+
+            self.hero_title = Gtk.Label(label="Checking for updates…")
+            self.hero_title.set_xalign(0.0)
+            self.hero_title.add_css_class("hero-title")
+
+            self.hero_subtitle = Gtk.Label(label=self.os_name)
+            self.hero_subtitle.set_xalign(0.0)
+            self.hero_subtitle.add_css_class("hero-subtitle")
+            self.hero_subtitle.set_ellipsize(Pango.EllipsizeMode.END)
+
+            hero_text_box.append(self.hero_title)
+            hero_text_box.append(self.hero_subtitle)
+
+            self.update_btn = Gtk.Button(label="Update All")
+            self.update_btn.add_css_class("violet-pill-btn")
+            self.update_btn.set_valign(Gtk.Align.CENTER)
+            self.update_btn.connect("clicked", self._on_update_clicked)
+
+            hero.append(icon_ring)
+            hero.append(hero_text_box)
+            hero.append(self.update_btn)
+            vbox.append(hero)
+
+            self.progress_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.progress_card.add_css_class("progress-card")
+            self.progress_card.set_visible(False)
+
+            prog_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.progress_spinner = Gtk.Spinner()
+            self.progress_label = Gtk.Label(label="Working…")
+            self.progress_label.set_xalign(0.0)
+            self.progress_label.set_hexpand(True)
+            self.progress_label.add_css_class("pkg-name")
+            prog_header.append(self.progress_spinner)
+            prog_header.append(self.progress_label)
+
+            self.progress_bar = Gtk.ProgressBar()
+            self.progress_bar.set_pulse_step(0.12)
+
+            self.details_expander = Gtk.Expander(label="Details")
+            self.details_expander.set_expanded(False)
+
+            log_scroll = Gtk.ScrolledWindow()
+            log_scroll.set_min_content_height(140)
+            log_scroll.set_max_content_height(220)
+            self.log_view = Gtk.TextView()
+            self.log_view.set_editable(False)
+            self.log_view.set_cursor_visible(False)
+            self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.log_view.add_css_class("details-log")
+            self.log_buffer = self.log_view.get_buffer()
+            log_scroll.set_child(self.log_view)
+            self.details_expander.set_child(log_scroll)
+
+            self.progress_card.append(prog_header)
+            self.progress_card.append(self.progress_bar)
+            self.progress_card.append(self.details_expander)
+            vbox.append(self.progress_card)
+
+            self.pkg_section_label = Gtk.Label(label="AVAILABLE PACKAGES")
+            self.pkg_section_label.set_xalign(0.0)
+            self.pkg_section_label.add_css_class("section-heading")
+            vbox.append(self.pkg_section_label)
+
+            self.pkg_list = Gtk.ListBox()
+            self.pkg_list.set_selection_mode(Gtk.SelectionMode.NONE)
+            self.pkg_list.add_css_class("boxed-list")
+            vbox.append(self.pkg_list)
+
+            clamp.set_child(vbox)
+            scrolled.set_child(clamp)
+
+            self.empty_status = Adw.StatusPage()
+            self.empty_status.set_icon_name("object-select-symbolic")
+            self.empty_status.set_title("System is up to date")
+            self.empty_status.set_description(
+                f"{self.os_name} · {format_relative_time(self.last_checked_ts)}"
+            )
+
+            check_again_btn = Gtk.Button(label="Check Again")
+            check_again_btn.add_css_class("violet-pill-btn")
+            check_again_btn.set_halign(Gtk.Align.CENTER)
+            check_again_btn.connect("clicked", self._on_refresh_clicked)
+            self.empty_status.set_child(check_again_btn)
+
+            self.updates_root_stack.add_named(scrolled, "list")
+            self.updates_root_stack.add_named(self.empty_status, "empty")
+            return self.updates_root_stack
+
+        def _build_history_page(self) -> Gtk.Widget:
+            self.history_root_stack = Gtk.Stack()
+
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+            clamp = Adw.Clamp()
+            clamp.set_maximum_size(740)
+            clamp.set_tightening_threshold(600)
+            clamp.set_margin_top(22)
+            clamp.set_margin_bottom(28)
+            clamp.set_margin_start(22)
+            clamp.set_margin_end(22)
+
+            self.history_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            clamp.set_child(self.history_box)
+            scrolled.set_child(clamp)
+
+            empty_history = Adw.StatusPage()
+            empty_history.set_icon_name("document-open-recent-symbolic")
+            empty_history.set_title("No update history yet")
+            empty_history.set_description("Recent APT upgrades and installations will appear here.")
+
+            self.history_root_stack.add_named(scrolled, "list")
+            self.history_root_stack.add_named(empty_history, "empty")
+            return self.history_root_stack
+
+        def _show_toast(self, message: str, timeout: int = 5) -> None:
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(timeout)
+            self.toast_overlay.add_toast(toast)
+
+        def _load_initial_data(self) -> None:
+            if self.preview_mode:
+                updates, history = get_preview_data()
+                self._apply_updates(updates, broken_count=0)
+                self._apply_history(history)
+                self._show_toast("All repositories synced · 0 broken packages", timeout=0)
+                return
+
+            def worker() -> None:
+                updates, broken = query_upgradable_packages()
+                history = read_apt_history()
+                GLib.idle_add(self._on_initial_loaded, updates, broken, history)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _on_initial_loaded(
+            self,
+            updates: list[PackageUpdate],
+            broken: int,
+            history: list[HistoryEntry],
+        ) -> bool:
+            self.last_checked_ts = get_last_apt_update_timestamp() or time.time()
+            self._apply_updates(updates, broken_count=broken)
+            self._apply_history(history)
+            if broken == 0:
+                self._show_toast("All repositories synced · 0 broken packages", timeout=4)
+            else:
+                self._show_toast(f"Attention · {broken} broken package(s) detected", timeout=6)
+            return False
+
+        def _apply_updates(self, updates: list[PackageUpdate], broken_count: int = 0) -> None:
+            self.updates = list(updates)
+            self.broken_count = broken_count
+            self.selected_names = {pkg.name for pkg in self.updates}
+
+            while True:
+                child = self.pkg_list.get_first_child()
+                if child is None:
+                    break
+                self.pkg_list.remove(child)
+
+            if not self.updates:
+                self.empty_status.set_description(
+                    f"{self.os_name} · {format_relative_time(self.last_checked_ts)}"
+                )
+                self.updates_root_stack.set_visible_child_name("empty")
+                return
+
+            self.updates_root_stack.set_visible_child_name("list")
+            for pkg in self.updates:
+                self.pkg_list.append(self._make_package_row(pkg))
+            self._refresh_hero_summary()
+
+        def _make_package_row(self, pkg: PackageUpdate) -> Gtk.ListBoxRow:
+            row = Gtk.ListBoxRow()
+            row.set_activatable(False)
+
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            hbox.set_valign(Gtk.Align.CENTER)
+
+            icon_box = Gtk.Box()
+            icon_box.add_css_class("pkg-icon-box")
+            icon_box.set_size_request(38, 38)
+            icon_box.set_hexpand(False)
+            icon_box.set_vexpand(False)
+            icon_box.set_halign(Gtk.Align.START)
+            icon_box.set_valign(Gtk.Align.CENTER)
+            icon_name = {
+                "Security": "security-high-symbolic",
+                "Kernel": "applications-system-symbolic",
+                "System": "package-x-generic-symbolic",
+            }.get(pkg.category, "package-x-generic-symbolic")
+            icon_img = Gtk.Image.new_from_icon_name(icon_name)
+            icon_img.set_pixel_size(18)
+            icon_img.set_halign(Gtk.Align.CENTER)
+            icon_img.set_valign(Gtk.Align.CENTER)
+            icon_img.set_margin_start(10)
+            icon_img.set_margin_end(10)
+            icon_img.set_margin_top(10)
+            icon_img.set_margin_bottom(10)
+            icon_img.add_css_class(f"pkg-icon-{pkg.category.lower()}")
+            icon_box.append(icon_img)
+
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            text_box.set_hexpand(True)
+            text_box.set_valign(Gtk.Align.CENTER)
+
+            name_lbl = Gtk.Label(label=pkg.name)
+            name_lbl.set_xalign(0.0)
+            name_lbl.add_css_class("pkg-name")
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+
+            size_str = format_size(pkg.size_bytes)
+            meta_parts = [f"{pkg.old_version}  →  {pkg.new_version}"]
+            if size_str:
+                meta_parts.append(size_str)
+            meta_lbl = Gtk.Label(label="  ·  ".join(meta_parts))
+            meta_lbl.set_xalign(0.0)
+            meta_lbl.add_css_class("pkg-meta")
+            meta_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+
+            text_box.append(name_lbl)
+            text_box.append(meta_lbl)
+
+            badge = Gtk.Label(label=pkg.category)
+            badge.set_xalign(0.5)
+            badge.add_css_class("badge-pill")
+            badge.add_css_class(f"badge-{pkg.category.lower()}")
+            badge.set_valign(Gtk.Align.CENTER)
+
+            toggle = Gtk.Switch()
+            toggle.set_active(True)
+            toggle.set_valign(Gtk.Align.CENTER)
+            toggle.connect("notify::active", self._on_pkg_toggled, pkg.name)
+
+            hbox.append(icon_box)
+            hbox.append(text_box)
+            hbox.append(badge)
+            hbox.append(toggle)
+
+            row.set_child(hbox)
+            return row
+
+        def _on_pkg_toggled(self, switch: Gtk.Switch, _pspec: object, pkg_name: str) -> None:
+            if switch.get_active():
+                self.selected_names.add(pkg_name)
+            else:
+                self.selected_names.discard(pkg_name)
+            self._refresh_hero_summary()
+
+        def _refresh_hero_summary(self) -> None:
+            total_count = len(self.updates)
+            selected_pkgs = [p for p in self.updates if p.name in self.selected_names]
+            selected_count = len(selected_pkgs)
+            total_bytes = sum(p.size_bytes for p in selected_pkgs)
+
+            noun = "update" if total_count == 1 else "updates"
+            self.hero_title.set_label(f"{total_count} {noun} ready")
+
+            sub_parts = [self.os_name]
+            size_text = format_size(total_bytes)
+            if size_text:
+                sub_parts.append(f"{size_text} download")
+            sub_parts.append(format_relative_time(self.last_checked_ts))
+            self.hero_subtitle.set_label("  ·  ".join(sub_parts))
+
+            if selected_count == 0:
+                self.update_btn.set_label("Update Selected (0)")
+                self.update_btn.set_sensitive(False)
+            elif selected_count == total_count:
+                self.update_btn.set_label("Update All")
+                self.update_btn.set_sensitive(not self.busy)
+            else:
+                self.update_btn.set_label(f"Update Selected ({selected_count})")
+                self.update_btn.set_sensitive(not self.busy)
+
+        def _apply_history(self, entries: Sequence[HistoryEntry]) -> None:
+            while True:
+                child = self.history_box.get_first_child()
+                if child is None:
+                    break
+                self.history_box.remove(child)
+
+            if not entries:
+                self.history_root_stack.set_visible_child_name("empty")
+                return
+
+            self.history_root_stack.set_visible_child_name("list")
+
+            heading = Gtk.Label(label="RECENT ACTIVITY")
+            heading.set_xalign(0.0)
+            heading.add_css_class("section-heading")
+            self.history_box.append(heading)
+
+            for entry in entries:
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                card.add_css_class("history-card")
+
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                date_lbl = Gtk.Label(label=entry.start_date)
+                date_lbl.set_xalign(0.0)
+                date_lbl.set_hexpand(True)
+                date_lbl.add_css_class("history-date")
+
+                badge = Gtk.Label(label=entry.action)
+                badge.add_css_class("badge-pill")
+                action_lower = entry.action.lower()
+                if action_lower in ("remove", "purge"):
+                    badge.add_css_class("badge-remove")
+                elif action_lower == "install":
+                    badge.add_css_class("badge-install")
+                else:
+                    badge.add_css_class("badge-upgrade")
+
+                top.append(date_lbl)
+                top.append(badge)
+                card.append(top)
+
+                if entry.packages:
+                    flow = Gtk.FlowBox()
+                    flow.set_selection_mode(Gtk.SelectionMode.NONE)
+                    flow.set_column_spacing(6)
+                    flow.set_row_spacing(6)
+                    flow.set_max_children_per_line(6)
+                    shown = entry.packages[:18]
+                    for pkg_name in shown:
+                        chip = Gtk.Label(label=pkg_name)
+                        chip.add_css_class("pkg-chip")
+                        flow.append(chip)
+                    if len(entry.packages) > len(shown):
+                        more = Gtk.Label(label=f"+{len(entry.packages) - len(shown)} more")
+                        more.add_css_class("pkg-meta")
+                        flow.append(more)
+                    card.append(flow)
+                elif entry.commandline:
+                    cmd_lbl = Gtk.Label(label=entry.commandline)
+                    cmd_lbl.set_xalign(0.0)
+                    cmd_lbl.add_css_class("pkg-meta")
+                    cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    card.append(cmd_lbl)
+
+                self.history_box.append(card)
+
+        def _set_busy(self, busy: bool, message: str = "") -> None:
+            self.busy = busy
+            self.refresh_btn.set_sensitive(not busy)
+            self.update_btn.set_sensitive(not busy and len(self.selected_names) > 0)
+
+            if busy:
+                self.updates_root_stack.set_visible_child_name("list")
+                self.progress_card.set_visible(True)
+                self.progress_label.set_label(message)
+                self.progress_spinner.start()
+                self.log_buffer.set_text("")
+                if self._pulse_source_id is None:
+                    self._pulse_source_id = GLib.timeout_add(90, self._pulse_progress)
+            else:
+                self.progress_spinner.stop()
+                if self._pulse_source_id is not None:
+                    GLib.source_remove(self._pulse_source_id)
+                    self._pulse_source_id = None
+                self.progress_bar.set_fraction(1.0)
+
+        def _pulse_progress(self) -> bool:
+            if not self.busy:
+                self._pulse_source_id = None
+                return False
+            self.progress_bar.pulse()
+            return True
+
+        def _append_log_line(self, line: str) -> bool:
+            end_iter = self.log_buffer.get_end_iter()
+            self.log_buffer.insert(end_iter, line)
+            mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
+            self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+            return False
+
+        def _run_privileged_stream(
+            self,
+            cmd: list[str],
+            busy_label: str,
+            on_done: Callable[[int, str], None],
+        ) -> None:
+            if self.busy:
+                return
+            if not shutil.which("pkexec"):
+                self._show_toast("pkexec is not installed on this system", timeout=6)
+                return
+
+            self._set_busy(True, busy_label)
+
+            def worker() -> None:
+                rc = 1
+                err_msg = ""
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        GLib.idle_add(self._append_log_line, line)
+                    rc = proc.wait()
+                except OSError as exc:
+                    err_msg = str(exc)
+                    GLib.idle_add(self._append_log_line, f"{err_msg}\n")
+                GLib.idle_add(self._finish_privileged, rc, err_msg, on_done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _finish_privileged(
+            self,
+            rc: int,
+            err_msg: str,
+            on_done: Callable[[int, str], None],
+        ) -> bool:
+            self._set_busy(False)
+            on_done(rc, err_msg)
+            return False
+
+        def _on_refresh_clicked(self, _btn: Gtk.Button) -> None:
+            if self.preview_mode:
+                self._show_toast("Preview mode · repositories already synced", timeout=4)
+                return
+            self._run_privileged_stream(
+                build_refresh_command(),
+                "Refreshing package lists…",
+                self._on_refresh_done,
+            )
+
+        def _on_refresh_done(self, rc: int, err_msg: str) -> None:
+            if rc in (126, 127):
+                self.progress_card.set_visible(False)
+                self._show_toast("Authentication cancelled", timeout=4)
+                return
+            if rc != 0:
+                self.progress_label.set_label("Refresh failed")
+                self._show_toast(err_msg or "Failed to refresh repositories", timeout=6)
+                return
+
+            self.progress_card.set_visible(False)
+            self.last_checked_ts = time.time()
+
+            def reload_worker() -> None:
+                updates, broken = query_upgradable_packages()
+                history = read_apt_history()
+                GLib.idle_add(self._after_refresh_reload, updates, broken, history)
+
+            threading.Thread(target=reload_worker, daemon=True).start()
+
+        def _after_refresh_reload(
+            self,
+            updates: list[PackageUpdate],
+            broken: int,
+            history: list[HistoryEntry],
+        ) -> bool:
+            self._apply_updates(updates, broken_count=broken)
+            self._apply_history(history)
+            n = len(updates)
+            noun = "update" if n == 1 else "updates"
+            self._show_toast(f"All repositories synced · {n} {noun} available", timeout=5)
+            return False
+
+        def _on_update_clicked(self, _btn: Gtk.Button) -> None:
+            if not self.selected_names:
+                return
+            if self.preview_mode:
+                n = len(self.selected_names)
+                noun = "package" if n == 1 else "packages"
+                self._show_toast(f"Preview mode · would update {n} {noun}", timeout=4)
+                return
+
+            all_names = [p.name for p in self.updates]
+            selected = [p.name for p in self.updates if p.name in self.selected_names]
+            try:
+                cmd = build_upgrade_command(all_names, selected)
+            except ValueError:
+                return
+
+            count = len(selected)
+            noun = "package" if count == 1 else "packages"
+            self._run_privileged_stream(
+                cmd,
+                f"Updating {count} {noun}…",
+                lambda rc, err: self._on_upgrade_done(rc, err, count),
+            )
+
+        def _on_upgrade_done(self, rc: int, err_msg: str, count: int) -> None:
+            if rc in (126, 127):
+                self.progress_card.set_visible(False)
+                self._show_toast("Authentication cancelled", timeout=4)
+                return
+            if rc != 0:
+                self.progress_label.set_label("Update finished with errors — open Details")
+                self.details_expander.set_expanded(True)
+                self._show_toast(err_msg or "Update failed — check Details", timeout=6)
+                return
+
+            self.progress_card.set_visible(False)
+            self.last_checked_ts = time.time()
+
+            def reload_worker() -> None:
+                updates, broken = query_upgradable_packages()
+                history = read_apt_history()
+                GLib.idle_add(self._after_upgrade_reload, updates, broken, history, count)
+
+            threading.Thread(target=reload_worker, daemon=True).start()
+
+        def _after_upgrade_reload(
+            self,
+            updates: list[PackageUpdate],
+            broken: int,
+            history: list[HistoryEntry],
+            count: int,
+        ) -> bool:
+            self._apply_updates(updates, broken_count=broken)
+            self._apply_history(history)
+            noun = "package" if count == 1 else "packages"
+            self._show_toast(f"Updated {count} {noun} successfully!", timeout=5)
+            return False
+
+    class BroUpdateApp(Adw.Application):
+        def __init__(self, preview_mode: bool = False) -> None:
+            flags = (
+                Gio.ApplicationFlags.NON_UNIQUE
+                if preview_mode
+                else Gio.ApplicationFlags.DEFAULT_FLAGS
+            )
+            super().__init__(application_id=APP_ID, flags=flags)
+            self.preview_mode = preview_mode
+
+        def do_startup(self) -> None:
+            Adw.Application.do_startup(self)
+            style_mgr = Adw.StyleManager.get_default()
+            style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
+            provider = Gtk.CssProvider()
+            provider.load_from_string(CUSTOM_CSS)
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
+
+        def do_activate(self) -> None:
+            win = self.props.active_window
+            if win is None:
+                win = BroUpdateWindow(self, preview_mode=self.preview_mode)
+            win.present()
+
+    return BroUpdateApp(preview_mode=preview)
+
+
+def run_gui(preview: bool = False) -> int:
+    """Launch the GTK4 + libadwaita BroUpdate application."""
+    app = create_app(preview=preview)
+    return app.run(None)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="broupdate",
+        description="BroUpdate — Dark GTK4 + libadwaita system updater for Debian.",
+    )
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"{APP_NAME} {__version__}",
+    )
+    parser.add_argument(
+        "--preview",
+        "--demo",
+        action="store_true",
+        dest="preview",
+        help="Open with sample updates and history for visual preview.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    return run_gui(preview=args.preview)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,5 @@
+broupdate (1.0.0) unstable; urgency=medium
+
+  * Initial release of BroUpdate dark GTK4 + libadwaita Debian system updater.
+
+ -- Tux Bros <tuxbros@users.noreply.github.com>  Mon, 21 Dec 2026 15:00:00 +0100

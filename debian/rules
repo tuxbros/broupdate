@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 0755 src/broupdate debian/broupdate/usr/bin/broupdate
+	install -D -m 0644 data/broupdate.desktop debian/broupdate/usr/share/applications/broupdate.desktop
+	install -D -m 0644 data/broupdate.svg debian/broupdate/usr/share/icons/hicolor/scalable/apps/broupdate.svg
+	install -D -m 0644 data/broupdate-48.png debian/broupdate/usr/share/icons/hicolor/48x48/apps/broupdate.png
+	install -D -m 0644 data/broupdate-128.png debian/broupdate/usr/share/icons/hicolor/128x128/apps/broupdate.png

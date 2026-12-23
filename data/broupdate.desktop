@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BroUpdate
+GenericName=System Updater
+Comment=Dark GTK4 + libadwaita system updater for Debian
+Exec=broupdate
+Icon=broupdate
+Terminal=false
+Categories=System;PackageManager;
+Keywords=apt;update;upgrade;packages;debian;
+StartupNotify=true
